@@ -64,6 +64,18 @@ class Servicio(Entidad):
         total = self.tarifa_base * unidades * (Decimal("1") - rebaja) * (Decimal("1") + tasa)
         return total.quantize(Decimal("0.01"))
 
+    def calcular_costo_reserva(self, cantidad=1):
+        """Calcula el precio que quedará fijado al confirmar una reserva."""
+        return self.calcular_costo(cantidad)
+
+    def comprometer_recursos(self, cantidad):
+        """Reserva recursos si la especialización del servicio los administra."""
+        self.validar_disponibilidad()
+
+    def liberar_recursos(self, cantidad):
+        """Libera recursos comprometidos; no aplica a servicios sin inventario."""
+        return None
+
     @abstractmethod
     def describir(self):
         """Devuelve una descripción legible del servicio concreto."""
@@ -100,30 +112,86 @@ class ServicioSala(Servicio):
 
 
 class ServicioEquipo(Servicio):
-    """Servicio de alquiler de equipos con inventario limitado."""
+    """Servicio de alquiler de equipos con inventario y unidades comprometidas."""
 
     def __init__(self, nombre, tarifa_base, unidades_disponibles):
         super().__init__(nombre, tarifa_base)
-        self.unidades_disponibles = unidades_disponibles
+        self._unidades_totales = unidades_disponibles
+        self._unidades_comprometidas = 0
         self.validar_parametros(unidades_disponibles=unidades_disponibles)
 
+    @property
+    def unidades_totales(self):
+        """Cantidad física total de equipos registrados."""
+        return self._unidades_totales
+
+    @property
+    def unidades_comprometidas(self):
+        """Unidades asignadas a reservas confirmadas aún no canceladas."""
+        return self._unidades_comprometidas
+
+    @property
+    def unidades_disponibles(self):
+        """Unidades libres que pueden comprometerse en nuevas reservas."""
+        return self._unidades_totales - self._unidades_comprometidas
+
     def describir(self):
-        return f"Equipo {self.nombre}, unidades {self.unidades_disponibles}"
+        return (f"Equipo {self.nombre}, disponibles {self.unidades_disponibles} "
+                f"de {self.unidades_totales}")
 
     def validar_parametros(self, **parametros):
-        unidades = parametros.get("unidades_disponibles", getattr(self, "unidades_disponibles", None))
+        unidades = parametros.get("unidades_disponibles", getattr(self, "_unidades_totales", None))
         if not isinstance(unidades, int) or isinstance(unidades, bool) or unidades < 0:
             raise DatosInvalidosError("Unidades disponibles deben ser entero no negativo.")
 
-    def calcular_costo(self, cantidad=1, *, impuesto=0, descuento=0):
-        """Calcula el alquiler del equipo después de validar cantidad e inventario."""
+    @staticmethod
+    def _cantidad_entera(cantidad):
         unidades = decimal_positivo(cantidad, "La cantidad")
-        self.validar_parametros(unidades_disponibles=self.unidades_disponibles)
         if unidades != unidades.to_integral_value():
             raise DatosInvalidosError("La cantidad de equipos debe ser un número entero.")
+        return int(unidades)
+
+    def calcular_costo(self, cantidad=1, *, impuesto=0, descuento=0):
+        """Calcula el costo y valida que haya inventario libre suficiente."""
+        unidades = self._cantidad_entera(cantidad)
+        self.validar_parametros(unidades_disponibles=self.unidades_totales)
         if unidades > self.unidades_disponibles:
-            raise DatosInvalidosError("La cantidad solicitada supera las unidades disponibles.")
+            raise ServicioNoDisponibleError(
+                f"Inventario insuficiente de {self.nombre}: "
+                f"{self.unidades_disponibles} disponibles y {unidades} solicitadas."
+            )
         return super().calcular_costo(unidades, impuesto=impuesto, descuento=descuento)
+
+    def calcular_costo_reserva(self, cantidad=1):
+        """Calcula el precio a fijar sin volver a contar el inventario libre.
+
+        La disponibilidad se comprueba de forma atómica en comprometer_recursos.
+        """
+        unidades = self._cantidad_entera(cantidad)
+        self.validar_parametros(unidades_disponibles=self.unidades_totales)
+        return Servicio.calcular_costo(self, unidades)
+
+    def comprometer_recursos(self, cantidad):
+        """Asigna inventario a una reserva confirmada sin permitir sobreventa."""
+        self.validar_disponibilidad()
+        unidades = self._cantidad_entera(cantidad)
+        if unidades > self.unidades_disponibles:
+            raise ServicioNoDisponibleError(
+                f"Inventario insuficiente de {self.nombre}: "
+                f"{self.unidades_disponibles} disponibles y {unidades} solicitadas."
+            )
+        self._unidades_comprometidas += unidades
+        LOGGER.info("Inventario comprometido de %s: %s; libres=%s",
+                    self.nombre, unidades, self.unidades_disponibles)
+
+    def liberar_recursos(self, cantidad):
+        """Devuelve al inventario las unidades de una reserva cancelada."""
+        unidades = self._cantidad_entera(cantidad)
+        if unidades > self._unidades_comprometidas:
+            raise DatosInvalidosError("No se pueden liberar más unidades de las comprometidas.")
+        self._unidades_comprometidas -= unidades
+        LOGGER.info("Inventario liberado de %s: %s; libres=%s",
+                    self.nombre, unidades, self.unidades_disponibles)
 
 
 class ServicioAsesoria(Servicio):
